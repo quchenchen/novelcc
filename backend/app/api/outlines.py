@@ -31,6 +31,7 @@ from app.services.ai_service import AIService
 from app.services.prompt_service import prompt_service, PromptService
 from app.services.memory_service import memory_service
 from app.services.plot_expansion_service import PlotExpansionService
+from app.services.outline_recommendation_service import outline_recommendation_service
 from app.logger import get_logger
 from app.api.settings import get_user_ai_service
 from app.utils.sse_response import SSEResponse, create_sse_response
@@ -463,6 +464,65 @@ async def predict_characters(
         logger.error(f"角色预测失败: {str(e)}")
         raise HTTPException(status_code=500, detail=f"角色预测失败: {str(e)}")
 
+
+@router.post("/recommend", summary="获取大纲数量智能推荐")
+async def get_outline_recommendation(
+    request_data: Dict[str, Any],
+    http_request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    根据项目信息获取智能推荐的大纲数量（基于番茄小说规范）
+
+    请求体：
+    {
+        "project_id": "项目ID",
+        "target_words": 100000,  // 可选，覆盖项目设置
+        "genre": "玄幻"  // 可选，覆盖项目类型
+    }
+
+    返回：
+    {
+        "outline_count": 20,
+        "chapters_per_outline": 1,
+        "mode": "one-to-one",
+        "reasoning": "...",
+        "estimated_total_chapters": 20,
+        "estimated_opening_words": 44000,
+        "novel_type": "medium",
+        "fanqie_compliant": true
+    }
+    """
+    user_id = getattr(http_request.state, 'user_id', None)
+    project_id = request_data.get("project_id")
+
+    if not project_id:
+        raise HTTPException(status_code=400, detail="缺少project_id参数")
+
+    # 验证项目权限
+    project = await verify_project_access(project_id, user_id, db)
+
+    try:
+        # 获取目标字数（优先使用请求参数，其次使用项目设置）
+        target_words = request_data.get("target_words") or project.target_words or 100000
+
+        # 获取小说类型（优先使用请求参数，其次使用项目设置）
+        genre = request_data.get("genre") or project.genre or "通用"
+
+        # 获取推荐
+        recommendation = outline_recommendation_service.recommend_initial_outline_count(
+            target_words=target_words,
+            genre=genre
+        )
+
+        logger.info(f"大纲推荐请求: project_id={project_id}, target_words={target_words}, "
+                   f"genre={genre}, result={recommendation['outline_count']}章")
+
+        return recommendation
+
+    except Exception as e:
+        logger.error(f"大纲推荐失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"大纲推荐失败: {str(e)}")
 
 
 async def _generate_new_outline(
@@ -1298,12 +1358,11 @@ async def new_outline_generator(
     db_committed = False
     try:
         yield await SSEResponse.send_progress("开始生成大纲...", 5)
-        
+
         project_id = data.get("project_id")
-        # 确保chapter_count是整数（前端可能传字符串）
-        chapter_count = int(data.get("chapter_count", 10))
+        user_chapter_count = data.get("chapter_count")
         enable_mcp = data.get("enable_mcp", True)
-        
+
         # 验证项目
         yield await SSEResponse.send_progress("加载项目信息...", 10)
         result = await db.execute(
@@ -1313,7 +1372,23 @@ async def new_outline_generator(
         if not project:
             yield await SSEResponse.send_error("项目不存在", 404)
             return
-        
+
+        # 基于番茄小说规范智能推荐初始大纲数量
+        # 用户手动指定的值优先级最高，无指定时使用智能推荐
+        if user_chapter_count is not None:
+            chapter_count = int(user_chapter_count)
+            logger.info(f"使用用户指定的大纲数量: {chapter_count}")
+        else:
+            # 使用智能推荐（基于番茄小说规范）
+            target_words = data.get("target_words") or project.target_words or 100000
+            genre = data.get("genre") or project.genre or "通用"
+            recommendation = outline_recommendation_service.recommend_initial_outline_count(
+                target_words=target_words,
+                genre=genre
+            )
+            chapter_count = recommendation["outline_count"]
+            logger.info(f"使用智能推荐的大纲数量: {chapter_count} ({recommendation['reasoning']})")
+
         yield await SSEResponse.send_progress(f"准备生成{chapter_count}章大纲...", 15)
         
         # 获取角色信息

@@ -19,12 +19,62 @@ from app.services.ai_service import AIService
 from app.services.mcp_tool_service import MCPToolService
 from app.services.prompt_service import prompt_service, PromptService
 from app.services.plot_expansion_service import PlotExpansionService
+from app.services.outline_recommendation_service import outline_recommendation_service
 from app.logger import get_logger
 from app.utils.sse_response import SSEResponse, create_sse_response
 from app.api.settings import get_user_ai_service
 
 router = APIRouter(prefix="/wizard-stream", tags=["项目创建向导(流式)"])
 logger = get_logger(__name__)
+
+
+def _extract_episodes_from_text(text: str, target_count: int = 80) -> list:
+    """从文本中提取剧集信息的辅助函数（JSON解析失败时的备用方案）"""
+    episodes = []
+
+    # 尝试按行分割，寻找包含"第X集"或类似模式的行
+    lines = text.split('\n')
+    current_episode = None
+
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+
+        # 检测剧集标题行（如：第1集、Episode 1、一、等）
+        import re
+        episode_match = re.match(r'(?:第?(\d+)集|Episode\s*(\d+)|^(\d+)[.、]|^([一二三四五六七八九十百]+)[.、])', line)
+        if episode_match:
+            if current_episode:
+                episodes.append(current_episode)
+            episode_num = episode_match.group(1) or episode_match.group(2) or episode_match.group(3) or "1"
+            current_episode = {
+                "episode_number": int(episode_num) if episode_num.isdigit() else len(episodes) + 1,
+                "title": line,
+                "synopsis": "",
+                "scenes": 3
+            }
+        elif current_episode:
+            # 累积简介内容
+            if current_episode["synopsis"]:
+                current_episode["synopsis"] += " " + line
+            else:
+                current_episode["synopsis"] = line
+
+    if current_episode:
+        episodes.append(current_episode)
+
+    # 如果仍然没有提取到任何剧集，生成默认结构
+    if not episodes:
+        for i in range(1, min(target_count, 21)):  # 默认生成20集
+            episodes.append({
+                "episode_number": i,
+                "title": f"第{i}集",
+                "synopsis": "待生成",
+                "scenes": 3
+            })
+
+    return episodes[:target_count]
 
 
 async def world_building_generator(
@@ -49,6 +99,11 @@ async def world_building_generator(
         chapter_count = data.get("chapter_count")
         character_count = data.get("character_count")
         outline_mode = data.get("outline_mode", "one-to-many")  # 大纲模式，默认一对多
+        # 竖屏剧相关参数
+        project_type = data.get("project_type", "novel")  # 项目类型：novel 或 drama
+        episode_count = data.get("episode_count")  # 集数
+        target_duration = data.get("target_duration")  # 目标时长(秒)
+        format_template = data.get("format_template")  # 剧本格式模板
         provider = data.get("provider")
         model = data.get("model")
         enable_mcp = data.get("enable_mcp", True)  # 默认启用MCP
@@ -272,6 +327,11 @@ async def world_building_generator(
             chapter_count=chapter_count,
             character_count=character_count,
             outline_mode=outline_mode,  # 设置大纲模式
+            # 竖屏剧相关字段
+            project_type=project_type,  # 项目类型：novel 或 drama
+            episode_count=episode_count if project_type == "drama" else 0,  # 集数
+            target_duration=target_duration if project_type == "drama" else 0,  # 目标时长(秒)
+            format_template=format_template,  # 剧本格式模板
             wizard_status="incomplete",
             wizard_step=1,
             status="planning"
@@ -1276,17 +1336,16 @@ async def outline_generator(
     db_committed = False
     try:
         yield await SSEResponse.send_progress("开始生成大纲...", 5)
-        
+
         project_id = data.get("project_id")
-        # 向导固定生成3个大纲节点（不展开）
-        outline_count = data.get("chapter_count", 3)
         narrative_perspective = data.get("narrative_perspective")
         target_words = data.get("target_words", 100000)
+        user_chapter_count = data.get("chapter_count")
         requirements = data.get("requirements", "")
         provider = data.get("provider")
         model = data.get("model")
         user_id = data.get("user_id")  # 从中间件注入
-        
+
         # 获取项目信息
         yield await SSEResponse.send_progress("加载项目信息...", 10)
         result = await db.execute(
@@ -1296,29 +1355,244 @@ async def outline_generator(
         if not project:
             yield await SSEResponse.send_error("项目不存在", 404)
             return
-        
+
+        # 基于番茄小说规范智能推荐初始大纲数量
+        # 用户手动指定的值优先级最高，无指定时使用智能推荐
+        if user_chapter_count is not None:
+            outline_count = user_chapter_count
+            logger.info(f"使用用户指定的大纲数量: {outline_count}")
+        else:
+            # 使用智能推荐（基于番茄小说规范）
+            recommendation = outline_recommendation_service.recommend_initial_outline_count(
+                target_words=target_words,
+                genre=project.genre or "通用"
+            )
+            outline_count = recommendation["outline_count"]
+            logger.info(f"使用智能推荐的大纲数量: {outline_count} ({recommendation['reasoning']})")
+
+        # 判断项目类型：改编/竖屏剧使用剧集生成，小说使用章节生成
+        is_drama_or_adaptation = project.project_type in ("drama", "adaptation")
+
+        # 改编模式：直接使用原著生成剧集
+        if is_drama_or_adaptation:
+            from app.models.episode import Episode
+            from app.models.scene import Scene
+
+            # 获取原始剧本（如果有）
+            original_script_content = None
+            if project.project_type == "adaptation":
+                from app.models.original_script import OriginalScript
+                from sqlalchemy import and_
+
+                script_result = await db.execute(
+                    select(OriginalScript).where(
+                        and_(
+                            OriginalScript.project_id == project_id,
+                            OriginalScript.parse_status == "parsed"
+                        )
+                    ).order_by(OriginalScript.created_at.desc()).limit(1)
+                )
+                original_script = script_result.scalar_one_or_none()
+                if original_script and original_script.parsed_data:
+                    original_script_content = original_script.parsed_data
+
+            # 改编模式：从原著生成剧集大纲
+            yield await SSEResponse.send_progress("改编模式：分析原著结构...", 20)
+
+            target_episodes = project.episode_count or 80
+
+            # 获取角色信息
+            yield await SSEResponse.send_progress("加载角色信息...", 25)
+            result = await db.execute(
+                select(Character).where(Character.project_id == project_id)
+            )
+            characters = result.scalars().all()
+
+            characters_info = "\n".join([
+                f"- {char.name} ({char.role_type}): {char.personality[:100] if char.personality else '暂无描述'}"
+                for char in characters
+            ])
+
+            # 改编模式使用专门的提示词模板
+            template = await PromptService.get_template("DRAMA_ADAPTATION_OUTLINE", user_id, db)
+
+            # 准备改编提示词
+            if original_script_content:
+                # 从解析的剧本数据中提取信息
+                script_summary = ""
+                if isinstance(original_script_content, dict):
+                    if "summary" in original_script_content:
+                        script_summary = original_script_content["summary"]
+                    if "episodes" in original_script_content:
+                        episodes_info = original_script_content["episodes"][:10]  # 取前10集作为参考
+                        script_summary += f"\n\n原剧结构参考（前10集）：\n"
+                        for ep in episodes_info:
+                            script_summary += f"- 第{ep.get('episode_number', '?')}集: {ep.get('title', '')} - {ep.get('synopsis', '')[:100]}\n"
+
+                adaptation_requirements = f"""请基于以下原著内容，改编为{target_episodes}集竖屏短剧大纲：
+
+【原著信息】
+{script_summary[:3000]}
+
+【改编要求】
+1. 目标集数：{target_episodes}集
+2. 单集时长：{project.target_duration or 180}秒
+3. 风格：女频大女主短剧风格
+4. 保持原著核心冲突和人物关系
+5. 强化女主角的主动性和智谋
+6. 每集结尾留悬念钩子
+7. 输出JSON格式：[{{"episode_number": 1, "title": "...", "synopsis": "...", "scenes": 3}}]
+
+【角色信息】
+{characters_info}
+
+请生成前20集的详细大纲（含每集场景数），后续集数可简要概述。
+"""
+            else:
+                # 无原著时的通用创作提示词
+                adaptation_requirements = f"""请创作{target_episodes}集竖屏短剧大纲：
+
+【项目信息】
+标题：{project.title}
+主题：{project.theme or "未设定"}
+类型：{project.genre or "通用"}
+
+【改编要求】
+1. 目标集数：{target_episodes}集
+2. 单集时长：{project.target_duration or 180}秒
+3. 风格：女频大女主短剧风格
+4. 每集结尾留悬念钩子
+5. 输出JSON格式：[{{"episode_number": 1, "title": "...", "synopsis": "...", "scenes": 3}}]
+
+【角色信息】
+{characters_info}
+
+请生成前20集的详细大纲（含每集场景数）。
+"""
+
+            outline_prompt = PromptService.format_prompt(
+                template if template else "{requirements}",
+                title=project.title,
+                theme=project.theme or "未设定",
+                genre=project.genre or "通用",
+                episode_count=target_episodes,
+                target_duration=project.target_duration or 180,
+                characters_info=characters_info or "暂无角色信息",
+                requirements=adaptation_requirements
+            )
+
+            # 流式生成剧集大纲
+            yield await SSEResponse.send_progress(f"生成{target_episodes}集大纲...", 30)
+
+            accumulated_text = ""
+            chunk_count = 0
+
+            async for chunk in user_ai_service.generate_text_stream(
+                prompt=outline_prompt,
+                provider=provider,
+                model=model
+            ):
+                chunk_count += 1
+                accumulated_text += chunk
+
+                # 发送内容块
+                yield await SSEResponse.send_chunk(chunk)
+
+                # 定期更新进度
+                if chunk_count % 5 == 0:
+                    progress = min(30 + (chunk_count // 3), 85)
+                    yield await SSEResponse.send_progress(
+                        f"生成剧集大纲中... ({len(accumulated_text)}字符)",
+                        progress
+                    )
+
+                if chunk_count % 20 == 0:
+                    yield await SSEResponse.send_heartbeat()
+
+            # 解析JSON结果
+            yield await SSEResponse.send_progress("解析剧集大纲...", 90)
+
+            try:
+                cleaned_text = user_ai_service._clean_json_response(accumulated_text)
+                episodes_data = json.loads(cleaned_text)
+                if not isinstance(episodes_data, list):
+                    episodes_data = [episodes_data]
+            except json.JSONDecodeError as e:
+                logger.error(f"剧集大纲JSON解析失败: {e}")
+                # 如果JSON解析失败，尝试从文本中提取结构
+                episodes_data = _extract_episodes_from_text(accumulated_text, target_episodes)
+
+            # 保存剧集到数据库
+            yield await SSEResponse.send_progress("保存剧集到数据库...", 92)
+
+            created_episodes = []
+            for index, ep_data in enumerate(episodes_data[:target_episodes], 1):
+                episode = Episode(
+                    project_id=project_id,
+                    episode_number=index,
+                    title=ep_data.get("title", f"第{index}集"),
+                    synopsis=ep_data.get("synopsis", ""),
+                    target_duration=project.target_duration or 180,
+                    scene_count=ep_data.get("scenes", 3)
+                )
+                db.add(episode)
+                created_episodes.append(episode)
+
+            await db.flush()
+            for episode in created_episodes:
+                await db.refresh(episode)
+
+            logger.info(f"✅ 改编模式：成功创建{len(created_episodes)}个剧集")
+
+            # 更新项目状态
+            project.wizard_status = "completed"
+            project.wizard_step = 3
+            project.status = "writing"
+
+            await db.commit()
+            db_committed = True
+
+            yield await SSEResponse.send_result({
+                "message": f"成功生成{len(created_episodes)}集大纲（改编模式）",
+                "episode_count": len(created_episodes),
+                "episodes": [
+                    {
+                        "id": ep.id,
+                        "episode_number": ep.episode_number,
+                        "title": ep.title,
+                        "synopsis": ep.synopsis[:100] + "..." if len(ep.synopsis) > 100 else ep.synopsis,
+                        "scene_count": ep.scene_count
+                    } for ep in created_episodes[:10]  # 只返回前10集作为预览
+                ],
+                "project_type": project.project_type
+            })
+
+            yield await SSEResponse.send_progress("改编模式大纲生成完成！", 100)
+            return
+
+        # ========== 小说模式：原有逻辑 ==========
         # 获取角色信息
         yield await SSEResponse.send_progress("加载角色信息...", 15)
         result = await db.execute(
             select(Character).where(Character.project_id == project_id)
         )
         characters = result.scalars().all()
-        
+
         characters_info = "\n".join([
             f"- {char.name} ({'组织' if char.is_organization else '角色'}, {char.role_type}): {char.personality[:100] if char.personality else '暂无描述'}"
             for char in characters
         ])
-        
+
         # 第一阶段：生成3个粗粒度大纲节点
         yield await SSEResponse.send_progress(f"生成{outline_count}个大纲节点...", 10)
-        
+
         outline_requirements = f"{requirements}\n\n【重要说明】这是小说的开局部分，请生成{outline_count}个大纲节点，重点关注：\n"
         outline_requirements += "1. 引入主要角色和世界观设定\n"
         outline_requirements += "2. 建立主线冲突和故事钩子\n"
         outline_requirements += "3. 展开初期情节，为后续发展埋下伏笔\n"
         outline_requirements += "4. 不要试图完结故事，这只是开始部分\n"
         outline_requirements += "5. 不要在JSON字符串值中使用中文引号（""''），请使用【】或《》标记\n"
-        
+
         # 获取自定义提示词模板
         template = await PromptService.get_template("OUTLINE_CREATE", user_id, db)
         outline_prompt = PromptService.format_prompt(
